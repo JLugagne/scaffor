@@ -132,9 +132,9 @@ When a relevant template exists, use it instead of writing files by hand:
   4. execute(template, command, …) — scaffold the files
 
 Only create files manually if no template covers the use case.`,
-	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, _ struct{}) (*sdkmcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, _ struct{}) (*sdkmcp.CallToolResult, any, error) {
 		logCall(session, "list", nil, nil)
-		s, err := resolveScaffolder(ctx, req, factory)
+		s, err := resolveScaffolder(factory)
 		if err != nil {
 			return errResult(err.Error()), nil, nil
 		}
@@ -236,9 +236,9 @@ Three modes depending on which arguments you provide:
 
 Call this before execute whenever you need to know which params are required.
 Prefer all=true when you need an overview of the entire template.`,
-	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, args docInput) (*sdkmcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args docInput) (*sdkmcp.CallToolResult, any, error) {
 		logCall(session, "doc", map[string]any{"template": args.Template, "command": args.Command, "all": args.All}, nil)
-		s, err := resolveScaffolder(ctx, req, factory)
+		s, err := resolveScaffolder(factory)
 		if err != nil {
 			return errResult(err.Error()), nil, nil
 		}
@@ -324,8 +324,8 @@ MCP client's project root (cwd).
 
 The output reports all file events (created, overwritten, skipped), shell command results,
 optional per-command hints, and shell commands.`,
-	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, args executeInput) (*sdkmcp.CallToolResult, any, error) {
-		s, err := resolveScaffolderWithDir(ctx, req, factory, args.Dir)
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args executeInput) (*sdkmcp.CallToolResult, any, error) {
+		s, err := resolveScaffolderWithDir(factory, args.Dir)
 		if err != nil {
 			return errResult(err.Error()), nil, nil
 		}
@@ -393,8 +393,8 @@ dir overrides the working directory for all steps. Defaults to the MCP client's 
 root (cwd).
 
 The output reports each step's file events, hints, and shell command results in sequence.`,
-	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, args batchExecuteInput) (*sdkmcp.CallToolResult, any, error) {
-		s, err := resolveScaffolderWithDir(ctx, req, factory, args.Dir)
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args batchExecuteInput) (*sdkmcp.CallToolResult, any, error) {
+		s, err := resolveScaffolderWithDir(factory, args.Dir)
 		if err != nil {
 			return errResult(err.Error()), nil, nil
 		}
@@ -466,9 +466,9 @@ Checks performed:
 Use this when authoring or editing a template manifest to catch mistakes before running
 execute. The dir argument lets you lint templates outside the default
 .scaffor-templates/ directory. Pass all=true to lint every template at once.`,
-	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, args lintInput) (*sdkmcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args lintInput) (*sdkmcp.CallToolResult, any, error) {
 		logCall(session, "lint", map[string]any{"template": args.Template, "dir": args.Dir, "all": args.All}, nil)
-		s, err := resolveScaffolder(ctx, req, factory)
+		s, err := resolveScaffolder(factory)
 		if err != nil {
 			return errResult(err.Error()), nil, nil
 		}
@@ -608,9 +608,9 @@ The validate block always runs regardless of dry_run (it is meant for final chec
 go build ./...).
 
 Pass all=true to test every template that has a test block defined.`,
-	}, func(ctx context.Context, req *sdkmcp.CallToolRequest, args testInput) (*sdkmcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, args testInput) (*sdkmcp.CallToolResult, any, error) {
 		logCall(session, "test", map[string]any{"template": args.Template, "all": args.All}, nil)
-		s, err := resolveScaffolder(ctx, req, factory)
+		s, err := resolveScaffolder(factory)
 		if err != nil {
 			return errResult(err.Error()), nil, nil
 		}
@@ -681,25 +681,15 @@ Pass all=true to test every template that has a test block defined.`,
 // An empty projectDir means fall back to os.Getwd().
 type ScaffolderFactory func(projectDir string) (service.ScaffolderCommands, error)
 
-// resolveScaffolder asks the MCP client for its roots, takes the first file://
-// URI as the project directory, and builds a ScaffolderCommands via factory.
-// Falls back to an empty projectDir (which makes the factory use os.Getwd()).
-func resolveScaffolder(ctx context.Context, req *sdkmcp.CallToolRequest, factory ScaffolderFactory) (service.ScaffolderCommands, error) {
-	projectDir := ""
-	if ss, ok := req.GetSession().(*sdkmcp.ServerSession); ok {
-		if result, err := ss.ListRoots(ctx, nil); err == nil && len(result.Roots) > 0 {
-			uri := result.Roots[0].URI
-			if after, ok := strings.CutPrefix(uri, "file://"); ok {
-				projectDir = after
-			}
-		}
-	}
-	return factory(projectDir)
+// resolveScaffolder builds a ScaffolderCommands for the current working directory.
+// An empty projectDir makes the factory use os.Getwd().
+func resolveScaffolder(factory ScaffolderFactory) (service.ScaffolderCommands, error) {
+	return factory("")
 }
 
-func resolveScaffolderWithDir(ctx context.Context, req *sdkmcp.CallToolRequest, factory ScaffolderFactory, dir string) (service.ScaffolderCommands, error) {
+func resolveScaffolderWithDir(factory ScaffolderFactory, dir string) (service.ScaffolderCommands, error) {
 	if dir != "" {
 		return factory(dir)
 	}
-	return resolveScaffolder(ctx, req, factory)
+	return resolveScaffolder(factory)
 }
