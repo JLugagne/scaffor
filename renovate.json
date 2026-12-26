@@ -2,9 +2,18 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["config:recommended"],
   "labels": ["dependencies"],
+  "minimumReleaseAge": "3 days",
+  "osvVulnerabilityAlerts": true,
   "automerge": true,
   "automergeType": "pr",
   "platformAutomerge": false,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "minimumReleaseAge": null,
+    "prCreation": "immediate",
+    "dependencyDashboardApproval": false,
+    "labels": ["security"]
+  },
   "packageRules": [
     {
       "description": "Group non-major Go module updates into a single PR",
