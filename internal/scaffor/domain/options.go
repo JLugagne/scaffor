@@ -1,7 +1,6 @@
 package domain
 
 // ExecuteOptions controls file-conflict behaviour during scaffolding.
-// ExecuteOptions controls file-conflict behaviour during scaffolding.
 type ExecuteOptions struct {
 	// DryRun prints shell_commands instead of executing them.
 	DryRun bool

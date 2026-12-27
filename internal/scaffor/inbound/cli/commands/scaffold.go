@@ -2,6 +2,8 @@ package commands
 
 import (
 	"fmt"
+	"os"
+	"sort"
 	"strings"
 
 	"github.com/JLugagne/scaffor/internal/scaffor/domain"
@@ -325,7 +327,7 @@ automatically. Pass --dry-run to print them without executing.`,
 		},
 	}
 
-	cmd.Flags().StringSliceVar(&sets, "set", nil, "Set a variable value (format: Key=Value). Repeat for multiple variables.")
+	cmd.Flags().StringArrayVar(&sets, "set", nil, "Set a variable value (format: Key=Value). Repeat for multiple variables.")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Print shell commands without executing them.")
 	cmd.Flags().BoolVar(&skip, "skip", false, "Skip files that already exist instead of failing.")
 	cmd.Flags().BoolVar(&force, "force", false, "Overwrite files that already exist instead of failing.")
@@ -367,22 +369,39 @@ Checks include:
 			}
 
 			if lintAll {
-				templates, err := scaffolder.ListTemplates(ctx)
-				if err != nil {
-					return fmt.Errorf("listing templates: %w", err)
+				var templateNames []string
+				if templateDir != "" {
+					entries, err := os.ReadDir(templateDir)
+					if err != nil {
+						return fmt.Errorf("reading templates directory %s: %w", templateDir, err)
+					}
+					for _, entry := range entries {
+						if entry.IsDir() {
+							templateNames = append(templateNames, entry.Name())
+						}
+					}
+					sort.Strings(templateNames)
+				} else {
+					templates, err := scaffolder.ListTemplates(ctx)
+					if err != nil {
+						return fmt.Errorf("listing templates: %w", err)
+					}
+					for _, t := range templates {
+						templateNames = append(templateNames, t.Name)
+					}
 				}
 
 				totalIssues := 0
 				failedTemplates := 0
-				for _, t := range templates {
-					errs := scaffolder.Lint(ctx, t.Name, templateDir)
+				for _, name := range templateNames {
+					errs := scaffolder.Lint(ctx, name, templateDir)
 					if len(errs) == 0 {
-						fmt.Printf("OK: %s has no issues\n", t.Name)
+						fmt.Printf("OK: %s has no issues\n", name)
 						continue
 					}
 
 					failedTemplates++
-					fmt.Printf("LINT ERRORS in %s:\n\n", t.Name)
+					fmt.Printf("LINT ERRORS in %s:\n\n", name)
 					for _, e := range errs {
 						fmt.Printf("  %s\n", e.Error())
 					}
@@ -393,7 +412,7 @@ Checks include:
 				if totalIssues > 0 {
 					return fmt.Errorf("lint failed: %d issue(s) in %d template(s)", totalIssues, failedTemplates)
 				}
-				fmt.Printf("\nAll %d template(s) OK\n", len(templates))
+				fmt.Printf("\nAll %d template(s) OK\n", len(templateNames))
 				return nil
 			}
 

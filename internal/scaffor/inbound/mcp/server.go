@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
+	"sync"
 
 	"github.com/JLugagne/scaffor/internal/scaffor/domain"
 	"github.com/JLugagne/scaffor/internal/scaffor/domain/service"
@@ -489,31 +491,48 @@ execute. The dir argument lets you lint templates outside the default
 			return errResult(sb.String()), nil, nil
 		}
 
-		templates, err := s.ListTemplates(ctx)
-		if err != nil {
-			return errResult(err.Error()), nil, nil
+		var names []string
+		if args.Dir != "" {
+			entries, err := os.ReadDir(args.Dir)
+			if err != nil {
+				return errResult(fmt.Sprintf("reading template directory %q: %v", args.Dir, err)), nil, nil
+			}
+			for _, entry := range entries {
+				if entry.IsDir() {
+					names = append(names, entry.Name())
+				}
+			}
+			sort.Strings(names)
+		} else {
+			templates, err := s.ListTemplates(ctx)
+			if err != nil {
+				return errResult(err.Error()), nil, nil
+			}
+			for _, tmpl := range templates {
+				names = append(names, tmpl.Name)
+			}
 		}
-		if len(templates) == 0 {
+		if len(names) == 0 {
 			return textResult("No templates found in .scaffor-templates/"), nil, nil
 		}
 
 		var sb strings.Builder
 		totalErrors := 0
-		for _, tmpl := range templates {
-			errs := s.Lint(ctx, tmpl.Name, args.Dir)
+		for _, name := range names {
+			errs := s.Lint(ctx, name, args.Dir)
 			if len(errs) == 0 {
-				fmt.Fprintf(&sb, "OK: %s has no issues\n", tmpl.Name)
+				fmt.Fprintf(&sb, "OK: %s has no issues\n", name)
 				continue
 			}
 			totalErrors += len(errs)
-			fmt.Fprintf(&sb, "LINT ERRORS in %s:\n", tmpl.Name)
+			fmt.Fprintf(&sb, "LINT ERRORS in %s:\n", name)
 			for _, e := range errs {
 				fmt.Fprintf(&sb, "  %s\n", e.Error())
 			}
 			sb.WriteString("\n")
 		}
 		if totalErrors > 0 {
-			fmt.Fprintf(&sb, "%d issue(s) found across %d template(s)", totalErrors, len(templates))
+			fmt.Fprintf(&sb, "%d issue(s) found across %d template(s)", totalErrors, len(names))
 			return errResult(sb.String()), nil, nil
 		}
 		return textResult(sb.String()), nil, nil
@@ -555,24 +574,44 @@ func errResult(text string) *sdkmcp.CallToolResult {
 	}
 }
 
+// captureStdoutMu serializes stdout captures so concurrent calls cannot swap
+// os.Stdout underneath each other.
+var captureStdoutMu sync.Mutex
+
 // captureStdout redirects os.Stdout to a pipe for the duration of fn, then
 // restores it and returns the captured output. This prevents Execute's
 // fmt.Printf calls from writing directly to the stdio transport channel.
 func captureStdout(fn func() error) (string, error) {
+	captureStdoutMu.Lock()
+	defer captureStdoutMu.Unlock()
+
 	r, w, err := os.Pipe()
 	if err != nil {
 		return "", err
 	}
+
+	// Drain the read end concurrently so writes larger than the pipe buffer
+	// do not block fn forever.
+	outCh := make(chan []byte, 1)
+	go func() {
+		data, _ := io.ReadAll(r)
+		_ = r.Close()
+		outCh <- data
+	}()
+
 	orig := os.Stdout
 	os.Stdout = w
+	defer func() {
+		os.Stdout = orig
+		_ = w.Close()
+	}()
 
 	fnErr := fn()
 
+	// Close the write end so the drain goroutine observes EOF, then collect
+	// the captured output.
 	_ = w.Close()
-	os.Stdout = orig
-
-	out, _ := io.ReadAll(r)
-	_ = r.Close()
+	out := <-outCh
 	return string(out), fnErr
 }
 

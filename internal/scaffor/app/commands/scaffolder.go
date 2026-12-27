@@ -3,10 +3,13 @@ package commands
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"text/template"
 	"text/template/parse"
@@ -65,7 +68,7 @@ func (h *ScaffolderHandler) GetTemplate(ctx context.Context, templateName string
 	if err != nil {
 		return tmpl, fmt.Errorf("failed to read manifest for template %s: %w", templateName, err)
 	}
-	if err := yaml.Unmarshal(data, &tmpl); err != nil {
+	if err := decodeYAMLStrict(data, &tmpl); err != nil {
 		return tmpl, fmt.Errorf("failed to parse manifest for template %s: %w", templateName, err)
 	}
 	if tmpl.Name == "" {
@@ -76,6 +79,18 @@ func (h *ScaffolderHandler) GetTemplate(ctx context.Context, templateName string
 		return tmpl, err
 	}
 	return tmpl, nil
+}
+
+// decodeYAMLStrict decodes YAML while rejecting unknown fields so manifest
+// and config typos surface as errors instead of silently doing nothing. An
+// empty document is treated as a valid zero value.
+func decodeYAMLStrict(data []byte, out any) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(out); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
 }
 
 func getFuncMap() template.FuncMap {
@@ -194,6 +209,8 @@ func (h *ScaffolderHandler) Execute(ctx context.Context, templateName, commandNa
 	// friendlier per-variable error before reaching this code path.
 	if params == nil {
 		params = map[string]string{}
+	} else {
+		params = cloneStringMap(params)
 	}
 	var missing []string
 	for _, v := range cmd.Variables {
@@ -215,7 +232,7 @@ func (h *ScaffolderHandler) Execute(ctx context.Context, templateName, commandNa
 
 	// Pre-flight check (only when neither skip nor force is set)
 	if !opts.Skip && !opts.Force {
-		if err := h.preFlightCheck(ctx, tmpl.Name, commandName, cmdMap, params); err != nil {
+		if err := h.preFlightCheck(ctx, commandName, cmdMap, params, opts.Dir); err != nil {
 			return nil, err
 		}
 	}
@@ -229,6 +246,7 @@ func (h *ScaffolderHandler) Execute(ctx context.Context, templateName, commandNa
 
 	// Execution
 	visited := make(map[string]bool)
+	skippedCommands := 0
 	var executedCommands []string
 	var createdFiles []string
 	var fileEvents []domain.FileEvent
@@ -236,26 +254,30 @@ func (h *ScaffolderHandler) Execute(ctx context.Context, templateName, commandNa
 
 	funcMap := getFuncMap()
 
-	// shellCmds accumulates resolved shell commands in order (mode + rendered string + pattern).
-	type resolvedCmd struct {
+	// shellSpec describes a shell command to run after files are written.
+	// Command-level specs capture the files belonging to that command, while
+	// template-level specs see every file produced by the execution chain.
+	type shellSpec struct {
 		mode    string // "all" or "per-file"
-		command string
+		command string // raw Go template, rendered with params + .Files/.File
 		pattern string
 		silent  bool
+		files   []string
 	}
-	var shellCmds []resolvedCmd
-
-	// cmdShellCmds accumulates per-command shell commands (rendered with params).
-	var cmdShellCmds []resolvedCmd
+	var shellSpecs []shellSpec
 
 	var executeNode func(cmdName string) error
 	executeNode = func(cmdName string) error {
 		if visited[cmdName] {
+			skippedCommands++
 			return nil
 		}
+		cmd, ok := cmdMap[cmdName]
+		if !ok {
+			return fmt.Errorf("command %q is not defined in template %q", cmdName, tmpl.Name)
+		}
 		visited[cmdName] = true
-
-		cmd := cmdMap[cmdName]
+		startFileIdx := len(createdFiles)
 
 		for _, fileTmpl := range cmd.Files {
 			// Resolve target path
@@ -267,13 +289,13 @@ func (h *ScaffolderHandler) Execute(ctx context.Context, templateName, commandNa
 			if err := pathTmpl.Execute(&pathBuf, params); err != nil {
 				return err
 			}
-			targetPath := pathBuf.String()
-			if opts.Dir != "" && !filepath.IsAbs(targetPath) {
-				targetPath = filepath.Join(opts.Dir, targetPath)
-			}
-
-			if err := safeDestination(targetPath); err != nil {
+			renderedPath := pathBuf.String()
+			if err := safeDestination(renderedPath); err != nil {
 				return err
+			}
+			targetPath := renderedPath
+			if opts.Dir != "" {
+				targetPath = filepath.Join(opts.Dir, targetPath)
 			}
 
 			// Check if file already exists (for skip/force handling).
@@ -311,6 +333,9 @@ func (h *ScaffolderHandler) Execute(ctx context.Context, templateName, commandNa
 			// Write content
 			content := []byte("")
 			if fileTmpl.Source != "" {
+				if err := validateSafePath(fileTmpl.Source, "source"); err != nil {
+					return err
+				}
 				tmplPath := filepath.Join(tmpl.Source, tmpl.Name, fileTmpl.Source)
 				tmplData, err := h.fs.ReadFile(ctx, tmplPath)
 				if err != nil {
@@ -353,17 +378,17 @@ func (h *ScaffolderHandler) Execute(ctx context.Context, templateName, commandNa
 			}
 		}
 
-		// Resolve per-command shell_commands with the same params as files/hints.
+		// Collect per-command shell_commands with a snapshot of the files
+		// produced by this command. Rendering/execution is deferred to the
+		// common pass below so mode/pattern and File/Files work identically
+		// to template-level shell_commands.
 		for _, sc := range cmd.ShellCommands {
-			t, err := template.New("cmdshell").Funcs(funcMap).Parse(sc.Command)
-			if err != nil {
-				return fmt.Errorf("failed to parse command shell_command %q: %w", sc.Command, err)
+			mode := sc.Mode
+			if mode == "" {
+				mode = "all"
 			}
-			var buf bytes.Buffer
-			if err := t.Execute(&buf, params); err != nil {
-				return fmt.Errorf("failed to render command shell_command %q: %w", sc.Command, err)
-			}
-			cmdShellCmds = append(cmdShellCmds, resolvedCmd{command: buf.String(), silent: sc.Silent})
+			scope := append([]string(nil), createdFiles[startFileIdx:]...)
+			shellSpecs = append(shellSpecs, shellSpec{mode: mode, command: sc.Command, pattern: sc.Pattern, silent: sc.Silent, files: scope})
 		}
 
 		executedCommands = append(executedCommands, cmdName)
@@ -391,18 +416,17 @@ func (h *ScaffolderHandler) Execute(ctx context.Context, templateName, commandNa
 	for _, hint := range hints {
 		fmt.Println(hint)
 	}
-	// Collect shell_commands from the template root.
-	// These are NOT rendered here — they are rendered in the second pass below
-	// with a combined context that includes both user params and File/Files.
+	// Collect shell_commands from the template root. These see every file
+	// produced by the execution chain.
 	for _, sc := range tmpl.ShellCommands {
 		mode := sc.Mode
 		if mode == "" {
 			mode = "all"
 		}
-		shellCmds = append(shellCmds, resolvedCmd{mode: mode, command: sc.Command, pattern: sc.Pattern, silent: sc.Silent})
+		shellSpecs = append(shellSpecs, shellSpec{mode: mode, command: sc.Command, pattern: sc.Pattern, silent: sc.Silent, files: createdFiles})
 	}
 
-	if len(cmdShellCmds) == 0 && len(shellCmds) == 0 {
+	if len(shellSpecs) == 0 {
 		return fileEvents, nil
 	}
 
@@ -412,21 +436,15 @@ func (h *ScaffolderHandler) Execute(ctx context.Context, templateName, commandNa
 	}
 	var toRun []renderedCmd
 
-	// Per-command shell_commands (already rendered with params).
-	for _, sc := range cmdShellCmds {
-		toRun = append(toRun, renderedCmd{rendered: sc.command, silent: sc.silent})
-	}
-
-	// Resolve per-file and all-files variants of template-level shell_commands.
+	// Resolve per-file and all-files variants of shell commands.
 	// {{ .Files }} → space-joined list of files matching the pattern
 	// {{ .File }} → individual file (per-file mode only)
-
-	for _, sc := range shellCmds {
+	for _, sc := range shellSpecs {
 		// Filter files based on pattern (if specified)
 		var matchingFiles []string
-		for _, f := range createdFiles {
+		for _, f := range sc.files {
 			if matchesPattern(f, sc.pattern) {
-				matchingFiles = append(matchingFiles, f)
+				matchingFiles = append(matchingFiles, shellVisiblePath(f, opts.Dir))
 			}
 		}
 
@@ -480,10 +498,7 @@ func (h *ScaffolderHandler) Execute(ctx context.Context, templateName, commandNa
 		fmt.Println()
 		for _, rc := range toRun {
 			fmt.Printf("Execute command: %s\n", rc.rendered)
-			cmd := exec.CommandContext(ctx, "sh", "-c", rc.rendered)
-			if opts.Dir != "" {
-				cmd.Dir = opts.Dir
-			}
+			cmd := shellCommandContext(ctx, rc.rendered, opts.Dir)
 			var out bytes.Buffer
 			cmd.Stdout = &out
 			cmd.Stderr = &out
@@ -507,13 +522,12 @@ func (h *ScaffolderHandler) Execute(ctx context.Context, templateName, commandNa
 		}
 	}
 
-	skippedCount := len(visited) - len(executedCommands)
-	fmt.Printf("SUCCESS: Executed %s/%s (%d commands, %d skipped)\n", templateName, commandName, len(executedCommands), skippedCount)
+	fmt.Printf("SUCCESS: Executed %s/%s (%d commands, %d skipped)\n", templateName, commandName, len(executedCommands), skippedCommands)
 
 	return fileEvents, nil
 }
 
-func (h *ScaffolderHandler) preFlightCheck(ctx context.Context, templateName, commandName string, cmdMap map[string]domain.TemplateCommand, params map[string]string) error {
+func (h *ScaffolderHandler) preFlightCheck(ctx context.Context, commandName string, cmdMap map[string]domain.TemplateCommand, params map[string]string, dir string) error {
 	funcMap := getFuncMap()
 
 	// planned collects every Files destination that will be created by the
@@ -530,9 +544,12 @@ func (h *ScaffolderHandler) preFlightCheck(ctx context.Context, templateName, co
 		if visited[cmdName] {
 			return nil
 		}
+		cmd, ok := cmdMap[cmdName]
+		if !ok {
+			return fmt.Errorf("command %q is not defined in template", cmdName)
+		}
 		visited[cmdName] = true
 		order = append(order, cmdName)
-		cmd := cmdMap[cmdName]
 
 		for _, fileTmpl := range cmd.Files {
 			pathTmpl, err := template.New("path").Funcs(funcMap).Parse(fileTmpl.Destination)
@@ -543,10 +560,13 @@ func (h *ScaffolderHandler) preFlightCheck(ctx context.Context, templateName, co
 			if err := pathTmpl.Execute(&pathBuf, params); err != nil {
 				return err
 			}
-			targetPath := pathBuf.String()
-
-			if err := safeDestination(targetPath); err != nil {
+			renderedPath := pathBuf.String()
+			if err := safeDestination(renderedPath); err != nil {
 				return err
+			}
+			targetPath := renderedPath
+			if dir != "" {
+				targetPath = filepath.Join(dir, targetPath)
 			}
 
 			planned[targetPath] = true
@@ -592,10 +612,13 @@ func (h *ScaffolderHandler) preFlightCheck(ctx context.Context, templateName, co
 			if err := targetTmpl.Execute(&targetBuf, params); err != nil {
 				return err
 			}
-			target := targetBuf.String()
-
-			if err := safeDestination(target); err != nil {
+			renderedTarget := targetBuf.String()
+			if err := safeDestination(renderedTarget); err != nil {
 				return err
+			}
+			target := renderedTarget
+			if dir != "" {
+				target = filepath.Join(dir, target)
 			}
 
 			if planned[target] {
@@ -628,7 +651,7 @@ func (h *ScaffolderHandler) Lint(ctx context.Context, templateName string, templ
 	if err != nil {
 		return []domain.LintError{{Field: "manifest", Message: fmt.Sprintf("failed to read manifest for template %s: %v", templateName, err)}}
 	}
-	if err := yaml.Unmarshal(data, &tmpl); err != nil {
+	if err := decodeYAMLStrict(data, &tmpl); err != nil {
 		return []domain.LintError{{Field: "manifest", Message: fmt.Sprintf("failed to parse manifest for template %s: %v", templateName, err)}}
 	}
 	if tmpl.Name == "" {
@@ -641,6 +664,12 @@ func (h *ScaffolderHandler) Lint(ctx context.Context, templateName string, templ
 	}
 
 	var errs []domain.LintError
+
+	// Validate post_commands cycles up-front so lint matches the runtime
+	// behavior of GetTemplate.
+	if err := detectPostCommandCycle(tmpl); err != nil {
+		errs = append(errs, domain.LintError{Field: "post_commands", Message: err.Error()})
+	}
 
 	// Partials are loaded once for the whole lint pass so that subsequent
 	// per-file syntax checks can resolve `{{ template "name" . }}` calls.
@@ -708,6 +737,15 @@ func (h *ScaffolderHandler) Lint(ctx context.Context, templateName string, templ
 
 		// Check variables used in destination paths, validate parsing, and on_conflict values
 		for _, f := range cmd.Files {
+			// Reject absolute destinations and literal parent traversal early.
+			if err := safeDestination(f.Destination); err != nil {
+				errs = append(errs, domain.LintError{
+					Command: cmd.Command,
+					Field:   "files.destination",
+					Message: err.Error(),
+				})
+			}
+
 			// Validate on_conflict value
 			if f.OnConflict != "" && f.OnConflict != "default" && f.OnConflict != "skip" && f.OnConflict != "force" {
 				errs = append(errs, domain.LintError{
@@ -738,6 +776,14 @@ func (h *ScaffolderHandler) Lint(ctx context.Context, templateName string, templ
 		// Check variables used in template file source contents and validate parsing
 		for _, f := range cmd.Files {
 			if f.Source == "" {
+				continue
+			}
+			if err := validateSafePath(f.Source, "source"); err != nil {
+				errs = append(errs, domain.LintError{
+					Command: cmd.Command,
+					Field:   "files.source",
+					Message: err.Error(),
+				})
 				continue
 			}
 			tmplPath := filepath.Join(templateDir, tmpl.Name, f.Source)
@@ -954,16 +1000,95 @@ func (h *ScaffolderHandler) Lint(ctx context.Context, templateName string, templ
 	return errs
 }
 
-// safeDestination rejects paths that contain ".." components to prevent
-// directory traversal outside the project directory.
-func safeDestination(path string) error {
+// validateSafePath rejects absolute paths and paths that contain ".."
+// components so templates cannot escape their project/template directory.
+func validateSafePath(path, kind string) error {
+	if filepath.IsAbs(path) {
+		return fmt.Errorf("%s path %q is not allowed: must be relative", kind, path)
+	}
 	clean := filepath.Clean(path)
 	for _, part := range strings.Split(clean, string(filepath.Separator)) {
 		if part == ".." {
-			return fmt.Errorf("destination path %q is not allowed: contains \"..\"", path)
+			return fmt.Errorf("%s path %q is not allowed: contains \"..\"", kind, path)
 		}
 	}
 	return nil
+}
+
+// safeDestination rejects destination paths that are absolute or contain ".."
+// components to prevent directory traversal outside the project directory.
+func safeDestination(path string) error {
+	return validateSafePath(path, "destination")
+}
+
+// cloneStringMap returns a shallow copy of m so callers' maps are not mutated
+// when defaults are filled in during Execute.
+func cloneStringMap(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// shellVisiblePath returns the path of filePath relative to dir when it is
+// inside dir, so shell commands running with cmd.Dir == dir can use .Files and
+// .File directly. Paths outside dir (or when dir is empty) are returned as-is.
+func shellVisiblePath(filePath, dir string) string {
+	if dir == "" {
+		return filePath
+	}
+	rel, err := filepath.Rel(dir, filePath)
+	if err != nil {
+		return filePath
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return filePath
+	}
+	return rel
+}
+
+// shellCommandContext builds a command that runs script with dir as its
+// working directory, using cmd /C on Windows and sh -c elsewhere.
+func shellCommandContext(ctx context.Context, script, dir string) *exec.Cmd {
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(ctx, "cmd", "/C", script)
+	} else {
+		cmd = exec.CommandContext(ctx, "sh", "-c", script)
+	}
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	return cmd
+}
+
+// containsContentBlock reports whether block appears in haystack as a
+// contiguous sequence of whole lines (ignoring a trailing newline). CRLF line
+// endings are normalized to LF on both sides.
+func containsContentBlock(haystack, block string) bool {
+	block = strings.TrimRight(strings.ReplaceAll(block, "\r\n", "\n"), "\n")
+	if block == "" {
+		return false
+	}
+	hLines := strings.Split(strings.ReplaceAll(haystack, "\r\n", "\n"), "\n")
+	bLines := strings.Split(block, "\n")
+	if len(bLines) > len(hLines) {
+		return false
+	}
+	for i := 0; i+len(bLines) <= len(hLines); i++ {
+		match := true
+		for j := range bLines {
+			if hLines[i+j] != bLines[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 // extractTemplateVars parses a Go text/template string and returns all
@@ -1169,19 +1294,11 @@ func (h *ScaffolderHandler) Test(ctx context.Context, templateName string) error
 		return fmt.Errorf("failed to copy template to temp dir: %w", err)
 	}
 
-	// Save original working directory and change to temp dir
-	origDir, err := os.Getwd()
-	if err != nil {
-		return fmt.Errorf("failed to get working directory: %w", err)
-	}
-	if err := os.Chdir(tmpDir); err != nil {
-		return fmt.Errorf("failed to change to temp directory: %w", err)
-	}
-	defer func() { _ = os.Chdir(origDir) }()
-
 	// Create a new handler scoped to .scaffor-templates/ inside the temp dir.
+	// All paths are absolute and opts.Dir is passed to Execute so the test
+	// never needs to change the process-wide working directory.
 	tmpFS := outboundfs.NewFileSystem()
-	tmpResolver := config.NewResolverForDir(config.DefaultLocalTemplatesDir)
+	tmpResolver := config.NewResolverForDir(filepath.Join(tmpDir, config.DefaultLocalTemplatesDir))
 	tmpHandler := NewScaffolderHandler(tmpFS, tmpResolver)
 
 	// Build set of all command names in the manifest
@@ -1198,7 +1315,7 @@ func (h *ScaffolderHandler) Test(ctx context.Context, templateName string) error
 		if params == nil {
 			params = map[string]string{}
 		}
-		_, err := tmpHandler.Execute(ctx, templateName, step.Command, params, domain.ExecuteOptions{Force: true, DryRun: step.DryRun})
+		_, err := tmpHandler.Execute(ctx, templateName, step.Command, params, domain.ExecuteOptions{Force: true, DryRun: step.DryRun, Dir: tmpDir})
 		if err != nil {
 			return fmt.Errorf("test step %q failed: %w", step.Command, err)
 		}
@@ -1208,8 +1325,7 @@ func (h *ScaffolderHandler) Test(ctx context.Context, templateName string) error
 	// Run validation commands
 	for _, cmd := range tmpl.Validate {
 		fmt.Printf("[validate] Running: %s\n", cmd)
-		c := exec.CommandContext(ctx, "sh", "-c", cmd)
-		c.Dir = tmpDir
+		c := shellCommandContext(ctx, cmd, tmpDir)
 		c.Stdout = os.Stdout
 		c.Stderr = os.Stderr
 		if err := c.Run(); err != nil {
@@ -1302,15 +1418,16 @@ func (h *ScaffolderHandler) applyInjections(
 		}
 
 		// Resolve target path exactly like a file destination.
-		target, err := renderPlain("injection-target", inj.Target)
+		renderedTarget, err := renderPlain("injection-target", inj.Target)
 		if err != nil {
 			return err
 		}
-		if opts.Dir != "" && !filepath.IsAbs(target) {
-			target = filepath.Join(opts.Dir, target)
-		}
-		if err := safeDestination(target); err != nil {
+		if err := safeDestination(renderedTarget); err != nil {
 			return err
+		}
+		target := renderedTarget
+		if opts.Dir != "" {
+			target = filepath.Join(opts.Dir, target)
 		}
 
 		anchor, err := renderPlain("injection-anchor", inj.Anchor)
@@ -1343,12 +1460,16 @@ func (h *ScaffolderHandler) applyInjections(
 		}
 		fileContent := string(data)
 
-		// Idempotency guard: prefer skip_if when set, else the trimmed content.
-		guard := skipIf
-		if guard == "" {
-			guard = strings.TrimRight(content, "\n")
-		}
-		if guard != "" && strings.Contains(fileContent, guard) {
+		// Idempotency guard: an explicit skip_if is matched as a substring; the
+		// default guard matches the rendered content as whole lines so that
+		// comments or unrelated code containing the snippet don't cause a
+		// false positive skip.
+		if skipIf != "" {
+			if strings.Contains(fileContent, skipIf) {
+				*fileEvents = append(*fileEvents, domain.FileEvent{Path: target, Action: "injection-skipped"})
+				continue
+			}
+		} else if containsContentBlock(fileContent, content) {
 			*fileEvents = append(*fileEvents, domain.FileEvent{Path: target, Action: "injection-skipped"})
 			continue
 		}

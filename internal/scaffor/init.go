@@ -23,9 +23,9 @@ func Setup(version string) Runner {
 			ignoreMissingSources bool
 		)
 
-		// Build the ScaffolderCommands factory once. It reads the resolved
-		// flags at call time, so PersistentPreRunE can populate them before
-		// any subcommand runs.
+		// Build the ScaffolderCommands factory once. It reads the flag
+		// variables at call time, after Cobra has parsed the flags but before
+		// any subcommand's RunE invokes the factory.
 		factory := func() (service.ScaffolderCommands, error) {
 			resolver, err := buildResolver(templatesDir, "", ignoreMissingSources)
 			if err != nil {
