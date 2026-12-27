@@ -1574,9 +1574,7 @@ shell_commands:
 }
 
 // TestScaffolder_Injection_DirJoin verifies ExecuteOptions.Dir is joined onto
-// a relative injection target at execution time. Force bypasses the pre-flight
-// check (which intentionally does not apply the Dir join) so this isolates the
-// runtime Dir-join behaviour.
+// a relative injection target at execution time.
 func TestScaffolder_Injection_DirJoin(t *testing.T) {
 	ctx := context.Background()
 
@@ -1598,6 +1596,48 @@ commands:
 	require.Len(t, events, 1)
 	assert.Equal(t, "proj/registry.go", events[0].Path)
 	assert.Contains(t, string(fs.files["proj/registry.go"]), "injected")
+}
+
+// TestScaffolder_Execute_DirPreFlight verifies the pre-flight check applies
+// ExecuteOptions.Dir so a same-named file outside the output directory does
+// not block execution, while an existing target inside it does.
+func TestScaffolder_Execute_DirPreFlight(t *testing.T) {
+	ctx := context.Background()
+	manifest := []byte(`name: tmpl
+commands:
+  - command: create
+    files:
+      - source: foo.txt.tmpl
+        destination: foo.txt
+`)
+	content := []byte("hello")
+
+	t.Run("file outside output dir does not block", func(t *testing.T) {
+		fs := &mockFS{files: map[string][]byte{
+			".scaffor-templates/tmpl/manifest.yaml": manifest,
+			".scaffor-templates/tmpl/foo.txt.tmpl":  content,
+			"foo.txt":                               []byte("existing in cwd"),
+		}}
+		handler := newHandler(fs)
+
+		events, err := handler.Execute(ctx, "tmpl", "create", map[string]string{}, domain.ExecuteOptions{Dir: "proj"})
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		assert.Equal(t, "proj/foo.txt", events[0].Path)
+	})
+
+	t.Run("existing file inside output dir blocks", func(t *testing.T) {
+		fs := &mockFS{files: map[string][]byte{
+			".scaffor-templates/tmpl/manifest.yaml": manifest,
+			".scaffor-templates/tmpl/foo.txt.tmpl":  content,
+			"proj/foo.txt":                          []byte("existing in target"),
+		}}
+		handler := newHandler(fs)
+
+		_, err := handler.Execute(ctx, "tmpl", "create", map[string]string{}, domain.ExecuteOptions{Dir: "proj"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "proj/foo.txt")
+	})
 }
 
 // TestScaffolder_Injection_DryRunApplies verifies that injections are applied
