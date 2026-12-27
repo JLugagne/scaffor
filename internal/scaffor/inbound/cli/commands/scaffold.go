@@ -219,6 +219,7 @@ func NewExecuteCommand(factory ScaffolderFactory) *cobra.Command {
 	var dryRun bool
 	var skip bool
 	var force bool
+	var outputDir string
 
 	cmd := &cobra.Command{
 		Use:   "execute <template> <command> [--set Key=Value ...]",
@@ -230,6 +231,9 @@ with the values you supply via --set.
 
 By default the command refuses to run if any target file already exists. Use
 --skip to silently skip existing files or --force to overwrite them.
+
+Relative file destinations and shell_commands run in the current working
+directory unless --dir is given.
 
 After files are written, shell_commands defined in the manifest are executed
 automatically. Pass --dry-run to print them without executing.`,
@@ -246,7 +250,10 @@ automatically. Pass --dry-run to print them without executing.`,
   scaffor execute service create --set Name=catalog --skip
 
   # Overwrite files that already exist
-  scaffor execute service create --set Name=catalog --force`,
+  scaffor execute service create --set Name=catalog --force
+
+  # Write output into a specific directory
+  scaffor execute service create --set Name=catalog --dir ./services/catalog`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -319,6 +326,7 @@ automatically. Pass --dry-run to print them without executing.`,
 				DryRun: dryRun,
 				Skip:   skip,
 				Force:  force,
+				Dir:    outputDir,
 			}
 			_, err = scaffolder.Execute(ctx, templateName, commandName, params, opts)
 			return err
@@ -329,6 +337,7 @@ automatically. Pass --dry-run to print them without executing.`,
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Print shell commands without executing them.")
 	cmd.Flags().BoolVar(&skip, "skip", false, "Skip files that already exist instead of failing.")
 	cmd.Flags().BoolVar(&force, "force", false, "Overwrite files that already exist instead of failing.")
+	cmd.Flags().StringVar(&outputDir, "dir", "", "Directory to write files and run shell commands in (default: current working directory).")
 	return cmd
 }
 

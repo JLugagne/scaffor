@@ -85,6 +85,7 @@ scaffor execute <template> <command> [--set Key=Value ...] [flags]
 - `--dry-run` — render files normally, but **print** `shell_commands` instead of executing them.
 - `--skip` — silently skip files that already exist instead of failing.
 - `--force` — overwrite files that already exist instead of failing.
+- `--dir <path>` — write relative file destinations and run `shell_commands` under this directory instead of the current working directory. Absolute destinations are left as-is.
 
 **Behavior:**
 - If any required variable is missing, execution aborts and prints the full `--set` usage line.
@@ -115,6 +116,9 @@ scaffor execute service create --set Name=catalog --dry-run
 # Skip or overwrite pre-existing files
 scaffor execute service create --set Name=catalog --skip
 scaffor execute service create --set Name=catalog --force
+
+# Write into a specific output directory
+scaffor execute service create --set Name=catalog --dir ./services/catalog
 ```
 
 ---

@@ -215,7 +215,7 @@ func (h *ScaffolderHandler) Execute(ctx context.Context, templateName, commandNa
 
 	// Pre-flight check (only when neither skip nor force is set)
 	if !opts.Skip && !opts.Force {
-		if err := h.preFlightCheck(ctx, tmpl.Name, commandName, cmdMap, params); err != nil {
+		if err := h.preFlightCheck(ctx, tmpl.Name, commandName, cmdMap, params, opts); err != nil {
 			return nil, err
 		}
 	}
@@ -267,12 +267,8 @@ func (h *ScaffolderHandler) Execute(ctx context.Context, templateName, commandNa
 			if err := pathTmpl.Execute(&pathBuf, params); err != nil {
 				return err
 			}
-			targetPath := pathBuf.String()
-			if opts.Dir != "" && !filepath.IsAbs(targetPath) {
-				targetPath = filepath.Join(opts.Dir, targetPath)
-			}
-
-			if err := safeDestination(targetPath); err != nil {
+			targetPath, err := resolveOutputPath(pathBuf.String(), opts.Dir)
+			if err != nil {
 				return err
 			}
 
@@ -513,7 +509,7 @@ func (h *ScaffolderHandler) Execute(ctx context.Context, templateName, commandNa
 	return fileEvents, nil
 }
 
-func (h *ScaffolderHandler) preFlightCheck(ctx context.Context, templateName, commandName string, cmdMap map[string]domain.TemplateCommand, params map[string]string) error {
+func (h *ScaffolderHandler) preFlightCheck(ctx context.Context, templateName, commandName string, cmdMap map[string]domain.TemplateCommand, params map[string]string, opts domain.ExecuteOptions) error {
 	funcMap := getFuncMap()
 
 	// planned collects every Files destination that will be created by the
@@ -543,9 +539,8 @@ func (h *ScaffolderHandler) preFlightCheck(ctx context.Context, templateName, co
 			if err := pathTmpl.Execute(&pathBuf, params); err != nil {
 				return err
 			}
-			targetPath := pathBuf.String()
-
-			if err := safeDestination(targetPath); err != nil {
+			targetPath, err := resolveOutputPath(pathBuf.String(), opts.Dir)
+			if err != nil {
 				return err
 			}
 
@@ -592,9 +587,8 @@ func (h *ScaffolderHandler) preFlightCheck(ctx context.Context, templateName, co
 			if err := targetTmpl.Execute(&targetBuf, params); err != nil {
 				return err
 			}
-			target := targetBuf.String()
-
-			if err := safeDestination(target); err != nil {
+			target, err := resolveOutputPath(targetBuf.String(), opts.Dir)
+			if err != nil {
 				return err
 			}
 
@@ -956,6 +950,19 @@ func (h *ScaffolderHandler) Lint(ctx context.Context, templateName string, templ
 
 // safeDestination rejects paths that contain ".." components to prevent
 // directory traversal outside the project directory.
+// resolveOutputPath validates a rendered destination for directory traversal
+// and joins the optional output directory onto relative paths. Validation runs
+// before the join so that an output directory containing ".." is allowed.
+func resolveOutputPath(rendered, dir string) (string, error) {
+	if err := safeDestination(rendered); err != nil {
+		return "", err
+	}
+	if dir != "" && !filepath.IsAbs(rendered) {
+		rendered = filepath.Join(dir, rendered)
+	}
+	return rendered, nil
+}
+
 func safeDestination(path string) error {
 	clean := filepath.Clean(path)
 	for _, part := range strings.Split(clean, string(filepath.Separator)) {
@@ -1306,10 +1313,8 @@ func (h *ScaffolderHandler) applyInjections(
 		if err != nil {
 			return err
 		}
-		if opts.Dir != "" && !filepath.IsAbs(target) {
-			target = filepath.Join(opts.Dir, target)
-		}
-		if err := safeDestination(target); err != nil {
+		target, err = resolveOutputPath(target, opts.Dir)
+		if err != nil {
 			return err
 		}
 
