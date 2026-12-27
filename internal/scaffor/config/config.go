@@ -4,7 +4,10 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -49,9 +52,6 @@ func ResolvePath() (string, error) {
 	return filepath.Join(home, ".config", "scaffor", "config.yml"), nil
 }
 
-// FindLocalTemplatesDir walks up from cwd until it finds a .scaffor-templates
-// directory, returning its absolute path. Returns "" if none is found.
-
 // Load reads the config file from its default location. When no file exists,
 // it returns a zero-value Config with Loaded=false and no error, letting
 // callers fall back to the current directory's .scaffor-templates/.
@@ -76,7 +76,9 @@ func LoadFrom(path string) (*Config, error) {
 		return nil, fmt.Errorf("reading config %s: %w", path, err)
 	}
 	cfg.Loaded = true
-	if err := yaml.Unmarshal(data, cfg); err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("parsing config %s: %w", path, err)
 	}
 	return cfg, nil

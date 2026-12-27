@@ -50,6 +50,7 @@ func (e *templateNotFoundError) Error() string {
 // and returns the session ready for tool calls.
 func connectTestServer(t *testing.T, scaffolder *mockScaffolder) *sdkmcp.ClientSession {
 	t.Helper()
+	t.Chdir(t.TempDir())
 	ctx := context.Background()
 
 	server := scafformlcp.NewServer(func(_ string) (service.ScaffolderCommands, error) {

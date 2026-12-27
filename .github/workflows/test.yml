@@ -15,7 +15,7 @@ jobs:
       image: golang:1.27-alpine
     steps:
       - name: Install build dependencies
-        run: apk add --no-cache gcc musl-dev curl
+        run: apk add --no-cache gcc musl-dev curl tar
       - uses: actions/checkout@v7
       - name: Cache Go modules
         uses: actions/cache@v6
@@ -45,7 +45,7 @@ jobs:
       image: golang:1.27-alpine
     steps:
       - name: Install build dependencies
-        run: apk add --no-cache gcc musl-dev
+        run: apk add --no-cache gcc musl-dev tar
       - uses: actions/checkout@v7
       - name: Cache Go modules
         uses: actions/cache@v6
@@ -58,6 +58,18 @@ jobs:
             ${{ runner.os }}-go-
       - name: Download dependencies
         run: go mod download
+      - name: Check gofmt
+        run: |
+          unformatted=$(gofmt -l cmd internal)
+          if [ -n "$unformatted" ]; then
+            echo "These files are not gofmt-formatted:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Lint bundled templates
+        run: go run ./cmd/scaffor --templates-dir .scaffor-templates lint --all
+      - name: Test bundled templates
+        run: go run ./cmd/scaffor --templates-dir .scaffor-templates test --all
       - name: Run tests with coverage
         run: go test -race -v -coverprofile=coverage.out ./...
       - name: Display coverage report
@@ -85,7 +97,7 @@ jobs:
       image: golang:1.27-alpine
     steps:
       - name: Install build dependencies
-        run: apk add --no-cache gcc musl-dev
+        run: apk add --no-cache gcc musl-dev tar
       - uses: actions/checkout@v7
       - name: Cache Go modules
         uses: actions/cache@v6

@@ -61,6 +61,28 @@ func TestLoadFrom_MalformedYAMLReturnsError(t *testing.T) {
 	assert.Contains(t, err.Error(), "parsing config")
 }
 
+func TestLoadFrom_UnknownFieldReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yml")
+	require.NoError(t, os.WriteFile(path, []byte("unknown_field: true\n"), 0o644))
+
+	_, err := config.LoadFrom(path)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "parsing config")
+	assert.Contains(t, err.Error(), "unknown_field")
+}
+
+func TestLoadFrom_EmptyFileIsAccepted(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yml")
+	require.NoError(t, os.WriteFile(path, []byte(""), 0o644))
+
+	cfg, err := config.LoadFrom(path)
+	require.NoError(t, err)
+	assert.True(t, cfg.Loaded)
+	assert.Empty(t, cfg.TemplateSources)
+}
+
 func TestExpandPath_Tilde(t *testing.T) {
 	t.Setenv("HOME", "/h")
 	got, err := config.ExpandPath("~/foo/bar")
@@ -80,11 +102,11 @@ func TestExpandPath_EnvVars(t *testing.T) {
 	t.Setenv("SUB", "sub")
 
 	cases := map[string]string{
-		"$SCAFFOR_BASE/templates":           "/base/templates",
-		"${SCAFFOR_BASE}/templates":         "/base/templates",
-		"$SCAFFOR_BASE/$SUB/t":              "/base/sub/t",
-		"/no/expansion":                     "/no/expansion",
-		"${SCAFFOR_BASE}/x/${SUB}":          "/base/x/sub",
+		"$SCAFFOR_BASE/templates":   "/base/templates",
+		"${SCAFFOR_BASE}/templates": "/base/templates",
+		"$SCAFFOR_BASE/$SUB/t":      "/base/sub/t",
+		"/no/expansion":             "/no/expansion",
+		"${SCAFFOR_BASE}/x/${SUB}":  "/base/x/sub",
 	}
 	for in, want := range cases {
 		got, err := config.ExpandPath(in)

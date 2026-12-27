@@ -16,12 +16,13 @@ scaffor's scaffolding tools so that LLM clients can list, inspect, and execute
 templates directly.
 
 Tools exposed:
-  list_templates   – list all templates in .scaffor-templates/
-  doc_template     – show documentation for a template or command
-  execute_template – execute a template command
-  batch_execute    – execute multiple commands in one call (cuts N round-trips to 1)
-  lint_template    – lint a template manifest
-  test_template    – run a template's test block in a temp directory
+  list          – list all available templates
+  doc           – show documentation for a template or command
+  execute       – execute a template command
+  batch_execute – execute multiple commands in one call (cuts N round-trips to 1)
+  lint          – lint a template manifest
+  test          – run a template's test block in a temp directory
+  status        – return the log of tool calls made during this session
 
 Configure your MCP client to run: scaffor mcp`,
 		RunE: func(cmd *cobra.Command, _ []string) error {

@@ -61,6 +61,17 @@ func TestFileSystem_WriteFile(t *testing.T) {
 		assert.Contains(t, string(got), "func main()")
 	})
 
+	t.Run("rejects invalid .go file without writing", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "broken.go")
+
+		err := fs.WriteFile(ctx, path, []byte("package main\nfunc main( {"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "formatting")
+		_, statErr := os.Stat(path)
+		assert.True(t, os.IsNotExist(statErr), "invalid Go file must not be created")
+	})
+
 	t.Run("returns error for unwritable path", func(t *testing.T) {
 		err := fs.WriteFile(ctx, "/nonexistent/dir/file.txt", []byte("x"))
 		require.Error(t, err)

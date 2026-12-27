@@ -2,6 +2,7 @@ package filesystem
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 
@@ -25,9 +26,10 @@ func (f *FileSystem) ReadFile(ctx context.Context, path string) ([]byte, error) 
 func (f *FileSystem) WriteFile(ctx context.Context, path string, content []byte) error {
 	if strings.HasSuffix(path, ".go") {
 		formatted, err := imports.Process(path, content, nil)
-		if err == nil {
-			content = formatted
+		if err != nil {
+			return fmt.Errorf("formatting %s: %w", path, err)
 		}
+		content = formatted
 	}
 	return os.WriteFile(path, content, 0644)
 }
