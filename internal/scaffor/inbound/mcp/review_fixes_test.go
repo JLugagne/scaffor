@@ -51,6 +51,7 @@ func (r *recordingScaffolder) Test(_ context.Context, _ string) error {
 
 func connectRecordingServer(t *testing.T, scaffolder service.ScaffolderCommands) *sdkmcp.ClientSession {
 	t.Helper()
+	t.Chdir(t.TempDir())
 	ctx := context.Background()
 
 	server := scafformlcp.NewServer(func(_ string) (service.ScaffolderCommands, error) {
